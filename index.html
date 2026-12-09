@@ -42,7 +42,7 @@ button:focus-visible,input:focus-visible{outline:3px solid #2b7bff;outline-offse
 .camtools{position:absolute;left:0;right:0;bottom:8px;display:flex;justify-content:center;gap:6px}
 .camtools button{min-height:40px;padding:0 12px;font-size:14px;background:rgba(0,0,0,.55);color:#fff;border:1px solid rgba(255,255,255,.5)}
 .camtools button[aria-pressed=true]{background:#fff;color:#000}
-.camdiag{font-size:11px;color:var(--mute);text-align:center;margin-top:4px;display:none}
+.camdiag{font-size:12px;color:var(--mute);text-align:center;margin-top:4px;display:none}
 .camwrap.on+.camdiag{display:block}
 .ctrl{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
 .big{min-height:64px;font-size:18px;background:var(--ink);color:var(--bg)}
@@ -115,7 +115,7 @@ details.rule ol{padding-left:20px;margin:8px 0 0;font-size:14px}
   <div class="camwrap" id="camwrap">
     <video id="video" playsinline muted autoplay></video>
     <div class="guide" id="guide"></div>
-    <div class="cap">ラベル右の太いバーコードを<b>縦のまま</b>枠に入れる<br><br>近すぎるとボケます。20cmほど離す</div>
+    <div class="cap">ラベル右の太いバーコードを<b>縦のまま</b>枠に入れる<br><br>20cmほど離す。ボケたら映像をタップ。読めなければ「カメラ切替」</div>
     <div class="res" id="camres"></div>
     <div class="camtools" id="camtools"></div>
   </div>
@@ -157,6 +157,7 @@ details.rule ol{padding-left:20px;margin:8px 0 0;font-size:14px}
 <section class="card">
   <details class="rule">
     <summary>運用ルール（スキャン忘れはアプリでは防げません）</summary>
+    <p class="hint">版 2026-12-09c</p>
     <ol>
       <li>梱包・ラベル貼りが済んだら、1個ずつ読む。緑が出た箱だけを「出す側」に置く。</li>
       <li>赤が出た箱は出さない。よけてから、管理者に伝える。</li>
@@ -309,7 +310,10 @@ function cancel(tr){const r=S.scans[tr];if(!r)return;r.status='cancelled';r.canc
 /* ---------- カメラで連続読み取り ----------
    FedEx のラベルは紙に横倒しで印刷されるため、スマホを縦に構えるとバーコードは縦向きに映る。
    枠（縦長）の部分だけを切り出し、90度回して読む。横向きに映した場合のために、回さない読み方も交互に試す。 */
-let camOn=false,lastText='',lastAt=0,stream=null,track=null,det=null,frames=0,fpsT=0,flip=0;
+let camOn=false,lastText='',lastAt=0,stream=null,track=null,det=null,detFail=0,frames=0,fpsT=0,flip=0,camErr='';
+const CAMKEY='fedexdup.cam';
+/* 端末によっては Promise が返ってこないことがあるので、必ず時間で打ち切る */
+const withTimeout=(pr,ms)=>Promise.race([pr,new Promise((_,ng)=>setTimeout(()=>ng(new Error('timeout')),ms))]);
 const ZX=window.ZXing;
 function makeHints(hard){const h=new Map();h.set(ZX.DecodeHintType.POSSIBLE_FORMATS,[ZX.BarcodeFormat.CODE_128]);if(hard)h.set(ZX.DecodeHintType.TRY_HARDER,true);return h}
 const liveReader=ZX?(()=>{const r=new ZX.MultiFormatReader();r.setHints(makeHints(false));return r})():null;
@@ -338,7 +342,10 @@ function drawCrop(r,rotate,maxLen){
 }
 async function scanFrame(){
   const v=$('video');if(v.readyState<2||!v.videoWidth)return null;
-  if(det){try{for(const x of await det.detect(v))if(extract(x.rawValue))return x.rawValue}catch(e){}}
+  if(det){
+    try{const rs=await withTimeout(det.detect(v),700);detFail=0;for(const x of rs)if(extract(x.rawValue))return x.rawValue}
+    catch(e){camErr='端末の読み取り: '+(e.message||e.name);if(++detFail>=3){det=null;camErr+='（止めて別の読み方に切替）'}}
+  }
   if(!liveReader)return null;
   const r=guideRect();flip++;
   let t=tryDecode(drawCrop(r,true,1920),flip%3===0);       // 縦に映ったバーコード（ふつうの持ち方）。3回に1回はボケに強い読み方
@@ -364,7 +371,10 @@ async function loop(){
     if(t)onText(t);
   }
   const now=performance.now();
-  if(now-fpsT>1000){const v=$('video');$('camdiag').textContent='映像 '+v.videoWidth+'×'+v.videoHeight+'・1秒に'+frames+'回読み取り中'+(det?'（端末の読み取り機能あり）':'');frames=0;fpsT=now}
+  if(now-fpsT>1000){const v=$('video');
+    $('camdiag').textContent='映像 '+v.videoWidth+'×'+v.videoHeight+'・1秒に'+frames+'回読み取り中'+(det?'・端末の読み取りあり':'・端末の読み取りなし')+
+      (track&&track.label?'・'+track.label:'')+(camErr?'・'+camErr:'')+(v.videoWidth?'':'・映像が来ていません');
+    frames=0;fpsT=now}
   setTimeout(loop,30);
 }
 function camTools(){
@@ -377,30 +387,76 @@ function camTools(){
     zs.forEach(z=>{const b=document.createElement('button');b.dataset.z=z;b.textContent=z+'×';b.onclick=()=>set(z);box.appendChild(b)});
     set(zs.includes(2)?2:zs[zs.length-1]);   // 2倍で少し離して構えるとピントが合いやすい
   }
+  if(backCams.length>1){
+    const b=document.createElement('button');b.textContent='カメラ切替';b.onclick=camSwitch;box.appendChild(b);
+  }
   if(caps.torch){
     const b=document.createElement('button');b.textContent='ライト';b.setAttribute('aria-pressed','false');
     b.onclick=()=>{const on=b.getAttribute('aria-pressed')!=='true';track.applyConstraints({advanced:[{torch:on}]}).then(()=>b.setAttribute('aria-pressed',String(on))).catch(()=>{})};
     box.appendChild(b);
   }
 }
-async function camStart(){
-  if(!window.isSecureContext||!navigator.mediaDevices){judge('err','このページではカメラが使えません','','https のアドレスで開いてください。「写真で読む」か手入力は使えます。');return}
-  if(!det&&'BarcodeDetector' in window){try{const f=await BarcodeDetector.getSupportedFormats();if(f.includes('code_128'))det=new BarcodeDetector({formats:['code_128']})}catch(e){}}
+async function openStream(deviceId){
+  const size={width:{ideal:1920},height:{ideal:1080}};
+  const c=deviceId?{deviceId:{exact:deviceId},...size}:{facingMode:{ideal:'environment'},...size};
+  return withTimeout(navigator.mediaDevices.getUserMedia({audio:false,video:c}),12000);
+}
+let backCams=[];
+async function listBackCams(){
   try{
-    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}});
-  }catch(e){judge('err','カメラを開けませんでした','','カメラの使用を許可してください（設定 → Safari → カメラ）。「写真で読む」か手入力は使えます。');return}
+    const all=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');
+    const back=all.filter(d=>/back|rear|environment|背面|後/i.test(d.label));
+    backCams=back.length?back:all;
+  }catch(e){backCams=[]}
+}
+async function camStart(){
+  if(!window.isSecureContext||!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){judge('err','このブラウザではカメラが使えません','','Chrome で https のアドレスを開いてください。「写真で読む」か手入力は使えます。');return}
+  $('camBtn').textContent='カメラ起動中…';$('camBtn').disabled=true;camErr='';
+  if(!det&&'BarcodeDetector' in window){
+    try{const f=await withTimeout(BarcodeDetector.getSupportedFormats(),1500);if(f.includes('code_128'))det=new BarcodeDetector({formats:['code_128']})}catch(e){det=null}
+  }
+  let saved='';try{saved=localStorage.getItem(CAMKEY)||''}catch(e){}
+  try{stream=await openStream(saved)}
+  catch(e){
+    if(saved){try{localStorage.removeItem(CAMKEY)}catch(_){}try{stream=await openStream('')}catch(e2){e=e2}}
+    if(!stream){$('camBtn').disabled=false;$('camBtn').textContent='カメラで読む';
+      judge('err','カメラを開けませんでした','','('+(e.name||'')+' '+(e.message||'')+') カメラの使用を許可してください。ほかのアプリがカメラを使っていたら閉じてください。「写真で読む」か手入力は使えます。');return}
+  }
+  track=stream.getVideoTracks()[0];
+  await listBackCams();
+  /* Android の複数カメラ機では、ピントの合わない広角カメラが選ばれることがある。
+     初回は「camera2 0」（ふつうは標準の背面カメラ）を優先する */
+  if(!saved&&backCams.length>1){
+    const main=backCams.find(d=>/camera2 0\b|camera 0\b/i.test(d.label));
+    if(main&&main.deviceId&&track.getSettings&&track.getSettings().deviceId!==main.deviceId){
+      try{stream.getTracks().forEach(t=>t.stop());stream=await openStream(main.deviceId);track=stream.getVideoTracks()[0]}catch(e){stream=await openStream('');track=stream.getVideoTracks()[0]}
+    }
+  }
   const v=$('video');v.srcObject=stream;
-  $('camwrap').classList.add('on');$('camBtn').textContent='カメラを止める';camOn=true;
-  try{await v.play()}catch(e){}
-  track=stream.getVideoTracks()[0];camTools();
+  $('camwrap').classList.add('on');$('camBtn').disabled=false;$('camBtn').textContent='カメラを止める';camOn=true;
+  try{await withTimeout(v.play(),3000)}catch(e){camErr='映像の再生: '+(e.message||e.name)}
+  camTools();
   $('camwrap').scrollIntoView({behavior:'smooth',block:'start'});
   fpsT=performance.now();loop();
+}
+async function camSwitch(){
+  if(!backCams.length)return;
+  const cur=track&&track.getSettings?track.getSettings().deviceId:'';
+  const i=backCams.findIndex(d=>d.deviceId===cur);
+  const next=backCams[(i+1)%backCams.length];
+  camOn=false;try{stream.getTracks().forEach(t=>t.stop())}catch(e){}
+  try{stream=await openStream(next.deviceId);try{localStorage.setItem(CAMKEY,next.deviceId)}catch(e){}}
+  catch(e){stream=await openStream('');camErr='切替失敗: '+(e.name||'')}
+  track=stream.getVideoTracks()[0];const v=$('video');v.srcObject=stream;try{await withTimeout(v.play(),3000)}catch(e){}
+  camOn=true;camTools();loop();
 }
 function camStop(){
   camOn=false;try{stream&&stream.getTracks().forEach(t=>t.stop())}catch(e){}stream=null;track=null;
   $('video').srcObject=null;$('camwrap').classList.remove('on');$('camBtn').textContent='カメラで読む';
 }
 $('camBtn').onclick=()=>{unlock();camOn?camStop():camStart()};
+/* 映像をタップするとピントを合わせ直す */
+$('video').addEventListener('click',()=>{try{track&&track.applyConstraints({advanced:[{focusMode:'single-shot'}]}).then(()=>setTimeout(()=>track&&track.applyConstraints({advanced:[{focusMode:'continuous'}]}).catch(()=>{}),800)).catch(()=>{})}catch(e){}});
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&camOn)camStop()});
 
 /* ---------- 写真から読む ---------- */
