@@ -145,8 +145,10 @@ details.rule ol{padding-left:20px;margin:8px 0 0;font-size:14px}
 </section>
 
 <section class="card">
-  <h2>バックアップ</h2>
-  <p class="hint" style="margin:0 0 10px">記録はこのスマホのブラウザの中だけにあります。履歴の消去・機種変更・長く開かないことで消えることがあります。週に1回は書き出してください。</p>
+  <h2>共有記録・バックアップ</h2>
+  <p class="hint" style="margin:0 0 6px" id="srvinfo"></p>
+  <div class="row" style="margin-bottom:10px"><input id="devname" placeholder="この端末の名前（例：出荷台スマホ）" autocomplete="off"><button id="devsave" type="button">保存</button></div>
+  <p class="hint" style="margin:0 0 10px" id="bkhint">記録はこのスマホのブラウザの中だけにあります。履歴の消去・機種変更・長く開かないことで消えることがあります。週に1回は書き出してください。</p>
   <div class="bk">
     <button id="exp">記録を書き出す（CSV）</button>
     <label>CSVから戻す<input type="file" id="imp" accept=".csv,text/csv,text/plain"></label>
@@ -157,7 +159,7 @@ details.rule ol{padding-left:20px;margin:8px 0 0;font-size:14px}
 <section class="card">
   <details class="rule">
     <summary>運用ルール（スキャン忘れはアプリでは防げません）</summary>
-    <p class="hint">版 2026-12-09d</p>
+    <p class="hint">版 2026-12-09e</p>
     <ol>
       <li>梱包・ラベル貼りが済んだら、1個ずつ読む。緑が出た箱だけを「出す側」に置く。</li>
       <li>赤が出た箱は出さない。よけてから、管理者に伝える。</li>
@@ -272,40 +274,127 @@ function overlay(kind,html,buttons){
   setTimeout(()=>{const m=o.querySelector('.main');m&&m.focus()},50);
 }
 
-/* ---------- 判定の本体 ---------- */
-function check(tr,raw,how){
-  if(ovOpen)return;
-  const rawd=raw?digits(raw):'';
-  const hit=findSame(tr,rawd);
-  if(hit&&hit.status!=='cancelled'){
-    S.dups.push({tr:hit.tr,at:Date.now(),how});save();
-    sound('dup');buzz([400,150,400,150,400,150,400]);
-    overlay('dup',
-      '<div class="x">✕</div><div class="h">2回目です<br>出さないで</div>'+
-      '<div class="tr num">'+esc(pretty(hit.tr))+'</div>'+
-      '<div class="s">このラベルは <b>'+esc(fmtFull(hit.at))+'</b> に読んでいます。<br>この箱は出さずに、よけてください。</div>',
-      [{label:'箱をよけた（出さない）',main:true,act:()=>judge('err','よけた箱：出さない',hit.tr,'前回 '+fmtFull(hit.at)+' に読んだラベルです。管理者に伝えてください。')},
-       {label:'前回は出していない（持ち越し）→ 今回出す',confirm:'本当に前回は出していませんか？ もう一度押すと今回出す扱いにします',
-        act:()=>{hit.at=Date.now();hit.day=today();(hit.notes=hit.notes||[]).push('持ち越し '+fmt(Date.now()));save();judge('ok','持ち越しとして記録',hit.tr,'前回の記録を今日に付け替えました。')}}]);
-    render();return;
-  }
-  if(hit&&hit.status==='cancelled'){
-    sound('warn');buzz([200,100,200]);
-    overlay('warn',
-      '<div class="x">!</div><div class="h">取り消した番号です</div><div class="tr num">'+esc(pretty(hit.tr))+'</div>'+
-      '<div class="s">'+esc(fmtFull(hit.cancelledAt||hit.at))+' に取り消したラベルです。<br>本当にこの箱を出しますか？</div>',
-      [{label:'出す（登録し直す）',main:true,act:()=>{hit.status='active';hit.at=Date.now();hit.day=today();save();lastAdded=hit.tr;judge('ok','登録し直しました',hit.tr,'取消済みだったラベルを、今日出す箱として登録しました。',hit.tr)}},
-       {label:'出さない',act:()=>judge('err','出さない',hit.tr,'登録していません。')}]);
-    return;
-  }
-  const rec={tr,rawd:rawd!==tr?rawd:'',at:Date.now(),day:today(),status:'active',how};
-  S.scans[tr]=rec;
-  if(!save()){delete S.scans[tr];sound('warn');judge('err','記録できませんでした',tr,'スマホの保存領域に書けません。プライベートブラウズを止めるか、空き容量を確認してください。');return}
-  lastAdded=tr;sound('ok');buzz(80);
-  judge('ok','OK・1回目',tr,'ラベルの TRK# と同じ番号か、目で確かめてください。',tr);
+/* ---------- 共有記録（スプレッドシート）----------
+   設定リンク（#s=...）を開くと、接続先と合言葉がこの端末に保存される。合言葉はページには書かない。
+   照合はスプレッドシート側で1件ずつ順番に行うので、2台が同時に同じラベルを読んでも片方は必ず重複になる。
+   通信できないときは、この端末の記録だけで照合して「未送信」として残し、つながったら送る。 */
+const SKEY='fedexdup.server';
+let SRV=null;try{SRV=JSON.parse(localStorage.getItem(SKEY)||'null')}catch(e){}
+(function readSetupLink(){
+  const m=location.hash.match(/[#&]s=([^&]+)/);if(!m)return;
+  try{
+    const j=JSON.parse(decodeURIComponent(escape(atob(m[1].replace(/-/g,'+').replace(/_/g,'/')))));
+    if(j.u&&j.t){SRV={url:j.u,token:j.t,device:(SRV&&SRV.device)||''};localStorage.setItem(SKEY,JSON.stringify(SRV))}
+  }catch(e){}
+  history.replaceState(null,'',location.pathname);
+})();
+let apiChain=Promise.resolve(),srvState={ok:null,at:0,err:'',dupToday:null};
+/* GAS は同時に呼ぶと壊れた応答を返すことがあるので、必ず1本ずつ順番に呼ぶ */
+function api(action,data,ms){
+  const run=async()=>{
+    const ctl=new AbortController(),tm=setTimeout(()=>ctl.abort(),ms||15000);
+    try{
+      const r=await fetch(SRV.url,{method:'POST',body:JSON.stringify({token:SRV.token,action,...data}),signal:ctl.signal,redirect:'follow'});
+      const j=await r.json();
+      if(!j.ok)throw new Error(j.error||'error');
+      srvState.ok=true;srvState.at=Date.now();srvState.err='';return j;
+    }catch(e){
+      srvState.ok=false;srvState.err=e.name==='AbortError'?'timeout':(e.message||String(e));throw e;
+    }finally{clearTimeout(tm)}
+  };
+  const p=apiChain.then(run,run);apiChain=p.catch(()=>{});return p;
+}
+const devName=()=>(SRV&&SRV.device)||'';
+
+/* ---------- 判定の画面 ---------- */
+function showDup(hit,how,later){
+  sound('dup');buzz([400,150,400,150,400,150,400]);
+  overlay('dup',
+    '<div class="x">✕</div><div class="h">'+(later?'あとから<br>重複が見つかりました':'2回目です<br>出さないで')+'</div>'+
+    '<div class="tr num">'+esc(pretty(hit.tr))+'</div>'+
+    '<div class="s">このラベルは <b>'+esc(fmtFull(hit.at))+'</b>'+(hit.device?'（'+esc(hit.device)+'）':'')+' に読んでいます。<br>'+
+    (later?'通信が切れている間に読んだ箱です。まだ手元にあれば出さずによけてください。':'この箱は出さずに、よけてください。')+'</div>',
+    [{label:'箱をよけた（出さない）',main:true,act:()=>judge('err','よけた箱：出さない',hit.tr,'前回 '+fmtFull(hit.at)+(hit.device?'（'+hit.device+'）':'')+' に読んだラベルです。管理者に伝えてください。')},
+     {label:'前回は出していない（持ち越し）→ 今回出す',confirm:'本当に前回は出していませんか？ もう一度押すと今回出す扱いにします',act:()=>carryover(hit)}]);
   render();
 }
-function cancel(tr){const r=S.scans[tr];if(!r)return;r.status='cancelled';r.cancelledAt=Date.now();save();render()}
+function showCancelled(hit){
+  sound('warn');buzz([200,100,200]);
+  overlay('warn',
+    '<div class="x">!</div><div class="h">取り消した番号です</div><div class="tr num">'+esc(pretty(hit.tr))+'</div>'+
+    '<div class="s">'+esc(fmtFull(hit.cancelledAt||hit.at))+' に取り消したラベルです。<br>本当にこの箱を出しますか？</div>',
+    [{label:'出す（登録し直す）',main:true,act:()=>reactivate(hit)},
+     {label:'出さない',act:()=>judge('err','出さない',hit.tr,'登録していません。')}]);
+}
+function showOk(tr,pending){
+  lastAdded=tr;sound('ok');buzz(80);
+  judge('ok','OK・1回目',tr,(pending?'※共有記録に届いていません（この端末だけで確認）。つながったら自動で送ります。':'')+'ラベルの TRK# と同じ番号か、目で確かめてください。',tr);
+  render();
+}
+async function carryover(hit){
+  hit.at=Date.now();hit.day=today();hit.notes=noteAdd(hit.notes,'持ち越し '+fmt(Date.now()));save();
+  judge('ok','持ち越しとして記録',hit.tr,'前回の記録を今日に付け替えました。');render();
+  if(SRV)try{await api('carryover',{tr:hit.tr,device:devName()})}catch(e){judge('err','共有記録に書けませんでした',hit.tr,'この端末では持ち越しにしました。通信を確認して、管理者に伝えてください。')}
+}
+async function reactivate(hit){
+  if(SRV){judge('','確認中…',hit.tr,'');try{await api('reactivate',{tr:hit.tr,device:devName()})}catch(e){sound('warn');judge('err','共有記録に書けませんでした',hit.tr,'通信を確認して、もう一度読んでください。登録はしていません。');return}}
+  const r=S.scans[hit.tr]||hit;r.status='active';r.at=Date.now();r.day=today();S.scans[r.tr]=r;save();
+  lastAdded=r.tr;sound('ok');judge('ok','登録し直しました',r.tr,'取消済みだったラベルを、今日出す箱として登録しました。',r.tr);render();
+}
+const noteAdd=(n,x)=>(n?(Array.isArray(n)?n.join(' / '):n)+' / ':'')+x;
+
+/* ---------- 判定の本体 ---------- */
+let checking=false;
+async function check(tr,raw,how){
+  if(ovOpen||checking)return;
+  const rawd=raw?digits(raw):'';
+  if(SRV){
+    checking=true;judge('','確認中…',tr,'共有記録と照らし合わせています。');
+    try{
+      const j=await api('scan',{tr,rawd:rawd!==tr?rawd:'',how,device:devName(),at:Date.now()},12000);
+      if(j.result==='dup'){S.dups.push({tr:j.rec.tr,at:Date.now(),how});save();mergeRec(j.rec);showDup(j.rec,how);return}
+      if(j.result==='cancelled'){mergeRec(j.rec);showCancelled(j.rec);return}
+      S.scans[tr]={...j.rec,how};save();showOk(tr,false);return;
+    }catch(e){
+      if(/bad_token/.test(e.message)){sound('warn');judge('err','共有記録の合言葉が違います',tr,'管理者から届いた設定リンクを開き直してください。登録はしていません。');return}
+      /* 通信できない：この端末の記録で照合して続ける */
+    }finally{checking=false}
+  }
+  localCheck(tr,rawd,how);
+}
+function mergeRec(r){const cur=S.scans[r.tr];if(!cur||!cur.pending)S.scans[r.tr]={...cur,...r,pending:false};save()}
+function localCheck(tr,rawd,how){
+  const hit=findSame(tr,rawd);
+  if(hit&&hit.status!=='cancelled'){S.dups.push({tr:hit.tr,at:Date.now(),how});save();showDup(hit,how);return}
+  if(hit&&hit.status==='cancelled'){showCancelled(hit);return}
+  const rec={tr,rawd:rawd!==tr?rawd:'',at:Date.now(),day:today(),status:'active',how,device:devName(),pending:!!SRV};
+  S.scans[tr]=rec;
+  if(!save()){delete S.scans[tr];sound('warn');judge('err','記録できませんでした',tr,'スマホの保存領域に書けません。プライベートブラウズを止めるか、空き容量を確認してください。');return}
+  showOk(tr,!!SRV);
+}
+/* 未送信を送り、共有記録の内容をこの端末に取り込む */
+let syncing=false;
+async function sync(){
+  if(!SRV||syncing)return;syncing=true;
+  try{
+    for(const r of Object.values(S.scans).filter(x=>x.pending)){
+      const j=await api('scan',{tr:r.tr,rawd:r.rawd,how:r.how,device:r.device||devName(),at:r.at,note:'通信が切れている間に読んだ分'});
+      if(j.result==='dup'&&j.rec.at<r.at){S.dups.push({tr:r.tr,at:r.at,how:r.how});delete S.scans[r.tr];S.scans[j.rec.tr]={...j.rec};save();if(!ovOpen)showDup(j.rec,r.how,true)}
+      else{r.pending=false;save()}
+    }
+    const j=await api('list',{days:120});
+    const keep={};for(const r of Object.values(S.scans))if(r.pending)keep[r.tr]=r;
+    const next={};for(const r of j.recs)next[r.tr]=r;
+    for(const r of Object.values(S.scans))if(!next[r.tr]&&r.at<Date.now()-120*864e5)next[r.tr]=r;  // 古い手元の記録は残す
+    S.scans={...next,...keep};srvState.dupToday=j.dupToday;save();
+  }catch(e){}
+  finally{syncing=false;render()}
+}
+async function cancel(tr){
+  const r=S.scans[tr];if(!r)return;
+  if(SRV&&!r.pending){try{await api('cancel',{tr,device:devName()})}catch(e){sound('warn');judge('err','取り消せませんでした',tr,'共有記録に届きませんでした。通信を確認して、もう一度押してください。');return}}
+  r.status='cancelled';r.cancelledAt=Date.now();if(r.pending)delete S.scans[tr];save();render();
+}
 
 /* ---------- カメラで連続読み取り ----------
    FedEx のラベルは紙に横倒しで印刷されるため、スマホを縦に構えるとバーコードは縦向きに映る。
@@ -547,25 +636,35 @@ let mode='today',armed=null;
 function render(){
   const d=today(),all=Object.values(S.scans);
   const active=all.filter(r=>r.status!=='cancelled'&&r.day===d);
-  const dups=S.dups.filter(x=>dayOf(x.at)===d);
-  $('cToday').textContent=active.length;$('cDup').textContent=dups.length;
-  $('dupStat').classList.toggle('bad',dups.length>0);
+  const nd=Math.max(S.dups.filter(x=>dayOf(x.at)===d).length,SRV&&srvState.dupToday!=null?srvState.dupToday:0);
+  $('cToday').textContent=active.length;$('cDup').textContent=nd;
+  $('dupStat').classList.toggle('bad',nd>0);
   const q=digits($('q').value);
   const list=all.filter(r=>(mode==='all'||r.day===d)&&(!q||r.tr.includes(q)||(r.rawd||'').includes(q))).sort((a,b)=>b.at-a.at).slice(0,300);
   $('empty').style.display=list.length?'none':'block';
   $('rows').innerHTML=list.map(r=>{
     const cx=r.status==='cancelled';
-    return '<tr class="'+(cx?'cx':'')+'"><td class="n num">'+esc(pretty(r.tr))+'</td><td>'+esc(fmt(r.at))+(r.notes?' <span class="st">持ち越し</span>':'')+'</td><td style="text-align:right">'+
+    return '<tr class="'+(cx?'cx':'')+'"><td class="n num">'+esc(pretty(r.tr))+'</td><td>'+esc(fmt(r.at))+(r.device?' <span class="st">'+esc(r.device)+'</span>':'')+(r.pending?' <span class="st" style="background:var(--yellow);color:#000">未送信</span>':'')+(/持ち越し/.test(r.notes||'')?' <span class="st">持ち越し</span>':'')+'</td><td style="text-align:right">'+
       (cx?'<span class="st">取消済み</span>':'<button class="del" data-id="'+esc(r.tr)+'">取消</button>')+'</td></tr>';
   }).join('');
   // 保存・バックアップの状態
   const n=all.length,lb=S.meta.lastBackup;
-  $('store').textContent=saveOK?'この端末に保存・'+n+'件':'保存できません';
+  const pend=all.filter(r=>r.pending).length;
+  if(SRV){
+    $('store').textContent=srvState.ok===false?'共有記録：つながりません'+(pend?'・未送信'+pend:''):srvState.ok?'共有記録：接続中'+(pend?'・未送信'+pend:''):'共有記録：確認中…';
+    $('store').style.background=srvState.ok===false?'var(--yellow)':'';$('store').style.color=srvState.ok===false?'#000':'';
+    $('srvinfo').textContent='共有記録（スプレッドシート）につないでいます。ほかの端末で読んだラベルも重複として止めます。'+(srvState.at?'最後の同期：'+fmt(srvState.at):'')+(srvState.ok===false?'（エラー：'+srvState.err+'）':'');
+    $('bkhint').textContent='記録の正本はスプレッドシートです。CSV の書き出しは予備です。';
+  }else{
+    $('store').textContent=saveOK?'この端末に保存・'+n+'件':'保存できません';
+    $('srvinfo').textContent='共有記録にはつないでいません（この端末の記録だけで照合）。複数の端末で使うときは、管理者から届く設定リンクを開いてください。';
+  }
   $('bkinfo').textContent='最後の書き出し：'+(lb?fmtFull(lb):'まだ');
   const wb=$('warnbar');let msg='';
   if(!saveOK)msg='記録を保存できません。プライベートブラウズを止めて開き直してください。';
   else if(!window.isSecureContext)msg='このページは https で開かれていないため、カメラ読み取りが使えません。';
-  else if(n>0&&Date.now()-(lb||Math.min(...all.map(r=>r.at)))>7*864e5)msg='記録の書き出しが1週間以上ありません。下の「記録を書き出す」を押してください。';
+  else if(SRV&&srvState.ok===false)msg='共有記録につながりません。いまは、この端末の記録だけで重複を確かめています（ほかの端末で読んだ分は分かりません）。'+(pend?'未送信 '+pend+'件。':'');
+  else if(!SRV&&n>0&&Date.now()-(lb||Math.min(...all.map(r=>r.at)))>7*864e5)msg='記録の書き出しが1週間以上ありません。下の「記録を書き出す」を押してください。';
   wb.textContent=msg;wb.classList.toggle('on',!!msg);
 }
 $('q').addEventListener('input',render);
@@ -581,7 +680,7 @@ $('rows').addEventListener('click',e=>{
 const csvq=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
 $('exp').onclick=async()=>{
   const head='tracking,raw_digits,scanned_at,status,cancelled_at,method,notes';
-  const rows=Object.values(S.scans).sort((a,b)=>a.at-b.at).map(r=>[r.tr,r.rawd||'',new Date(r.at).toISOString(),r.status,r.cancelledAt?new Date(r.cancelledAt).toISOString():'',r.how||'',(r.notes||[]).join(' / ')].map(csvq).join(','));
+  const rows=Object.values(S.scans).sort((a,b)=>a.at-b.at).map(r=>[r.tr,r.rawd||'',new Date(r.at).toISOString(),r.status,r.cancelledAt?new Date(r.cancelledAt).toISOString():'',r.how||'',(Array.isArray(r.notes)?r.notes.join(' / '):(r.notes||''))].map(csvq).join(','));
   const dups=S.dups.map(x=>[x.tr,'',new Date(x.at).toISOString(),'duplicate_blocked','',x.how||'',''].map(csvq).join(','));
   const csv='﻿'+[head,...rows,...dups].join('\n');
   const name='fedex-scans_'+today()+'.csv';
@@ -617,8 +716,14 @@ $('imp').addEventListener('change',async e=>{
 load();
 if(!Object.keys(S.scans).length&&!localStorage.getItem(KEY))save();
 try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
+$('devname').value=devName();
+$('devsave').onclick=()=>{const v=$('devname').value.trim().slice(0,30);if(SRV){SRV.device=v;localStorage.setItem(SKEY,JSON.stringify(SRV))}else{try{localStorage.setItem(SKEY+'.dev',v)}catch(e){}}$('devsave').textContent='保存しました';setTimeout(()=>$('devsave').textContent='保存',1500)};
+if(!SRV){try{$('devname').value=localStorage.getItem(SKEY+'.dev')||''}catch(e){}}
 render();
-setInterval(render,60000);   // 日付が変わったら「本日」を切り替える
+sync();
+setInterval(()=>{render();sync()},60000);   // 日付の切替と、ほかの端末の記録の取り込み
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync()});
+window.addEventListener('online',sync);
 }
 </script>
 </body>
