@@ -157,7 +157,7 @@ details.rule ol{padding-left:20px;margin:8px 0 0;font-size:14px}
 <section class="card">
   <details class="rule">
     <summary>運用ルール（スキャン忘れはアプリでは防げません）</summary>
-    <p class="hint">版 2026-12-09c</p>
+    <p class="hint">版 2026-12-09d</p>
     <ol>
       <li>梱包・ラベル貼りが済んだら、1個ずつ読む。緑が出た箱だけを「出す側」に置く。</li>
       <li>赤が出た箱は出さない。よけてから、管理者に伝える。</li>
@@ -325,6 +325,21 @@ function tryDecode(cv,hard){
   }
   return null;
 }
+/* ボケた縞をくっきりさせる（バーと直角の向き＝横方向だけに強いシャープ化をかける） */
+const cv2=document.createElement('canvas'),cg2=cv2.getContext('2d',{willReadFrequently:true});
+function sharpen(src,amt,rad){
+  const w=src.width,h=src.height;cv2.width=w;cv2.height=h;
+  const im=src.getContext('2d').getImageData(0,0,w,h),d=im.data,row=new Float32Array(w),pre=new Float32Array(w+1);
+  for(let y=0;y<h;y++){
+    const o=y*w*4;
+    for(let x=0;x<w;x++){const i=o+x*4;row[x]=d[i]*.3+d[i+1]*.59+d[i+2]*.11;pre[x+1]=pre[x]+row[x]}
+    for(let x=0;x<w;x++){
+      const a=Math.max(0,x-rad),b=Math.min(w-1,x+rad),m=(pre[b+1]-pre[a])/(b-a+1);
+      let v=row[x]+amt*(row[x]-m);v=v<0?0:v>255?255:v;const i=o+x*4;d[i]=d[i+1]=d[i+2]=v;
+    }
+  }
+  cg2.putImageData(im,0,0);return cv2;
+}
 /* 画面の枠 → 映像のどこか（object-fit:cover の切り取りを考える） */
 function guideRect(){
   const v=$('video'),vw=v.videoWidth,vh=v.videoHeight,bw=v.clientWidth,bh=v.clientHeight;
@@ -348,7 +363,11 @@ async function scanFrame(){
   }
   if(!liveReader)return null;
   const r=guideRect();flip++;
-  let t=tryDecode(drawCrop(r,true,1920),flip%3===0);       // 縦に映ったバーコード（ふつうの持ち方）。3回に1回はボケに強い読み方
+  /* 大きさを変えながら読む（ピントが甘いときは小さくした方が読めることがある） */
+  const sizes=[1920,1100,700];
+  const crop=drawCrop(r,true,sizes[flip%3]);
+  let t=tryDecode(crop,flip%3===0);                          // 縦に映ったバーコード（ふつうの持ち方）
+  if(!t)t=tryDecode(sharpen(crop,flip%2?2.5:1.5,flip%3===0?4:2));  // ボケているとき
   if(!t&&flip%2===0)t=tryDecode(drawCrop(r.full,false,1600)); // 横に映ったバーコード
   if(!t&&flip%2===1)t=tryDecode(drawCrop(r.full,true,1600));  // 枠から横にずれた縦のバーコード
   return t;
@@ -386,6 +405,9 @@ function camTools(){
     const set=z=>{track.applyConstraints({advanced:[{zoom:z}]}).catch(()=>{});box.querySelectorAll('[data-z]').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.z===z)))};
     zs.forEach(z=>{const b=document.createElement('button');b.dataset.z=z;b.textContent=z+'×';b.onclick=()=>set(z);box.appendChild(b)});
     set(zs.includes(2)?2:zs[zs.length-1]);   // 2倍で少し離して構えるとピントが合いやすい
+  }
+  {
+    const b=document.createElement('button');b.textContent='調査用に保存';b.onclick=snapshot;box.appendChild(b);
   }
   if(backCams.length>1){
     const b=document.createElement('button');b.textContent='カメラ切替';b.onclick=camSwitch;box.appendChild(b);
@@ -438,6 +460,20 @@ async function camStart(){
   camTools();
   $('camwrap').scrollIntoView({behavior:'smooth',block:'start'});
   fpsT=performance.now();loop();
+}
+/* 読めないときの調査用：今の映像と状態を1枚の画像にして保存・共有する */
+async function snapshot(){
+  const v=$('video');if(!v.videoWidth)return;
+  const c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight+140;const g=c.getContext('2d');
+  g.fillStyle='#000';g.fillRect(0,0,c.width,c.height);g.drawImage(v,0,0);
+  const r=guideRect();g.strokeStyle='#0f0';g.lineWidth=4;g.strokeRect(r.x,r.y,r.w,r.h);
+  let caps={},st={};try{caps=track.getCapabilities?track.getCapabilities():{};st=track.getSettings?track.getSettings():{}}catch(e){}
+  const lines=[$('camdiag').textContent,'UA: '+navigator.userAgent,'設定: '+JSON.stringify({w:st.width,h:st.height,zoom:st.zoom,focus:st.focusMode,fps:st.frameRate}),'機能: '+JSON.stringify({zoom:caps.zoom,focus:caps.focusMode,torch:caps.torch})];
+  g.fillStyle='#fff';g.font='22px sans-serif';lines.forEach((l,i)=>g.fillText(l.slice(0,160),10,v.videoHeight+30+i*30));
+  const blob=await new Promise(ok=>c.toBlob(ok,'image/jpeg',.9));
+  const file=new File([blob],'fedex-camera-check.jpg',{type:'image/jpeg'});
+  try{if(navigator.canShare&&navigator.canShare({files:[file]})){await navigator.share({files:[file],title:'カメラ調査'});return}}catch(e){if(e&&e.name==='AbortError')return}
+  const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=file.name;document.body.appendChild(a);a.click();a.remove();
 }
 async function camSwitch(){
   if(!backCams.length)return;
