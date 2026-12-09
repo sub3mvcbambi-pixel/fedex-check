@@ -31,11 +31,19 @@ button:focus-visible,input:focus-visible{outline:3px solid #2b7bff;outline-offse
 .stat span{font-size:13px;color:var(--mute)}
 .stat.bad b{color:var(--red)}
 /* カメラ */
-.camwrap{position:relative;border-radius:16px;overflow:hidden;background:#000;aspect-ratio:4/3;display:none}
+.camwrap{position:relative;border-radius:16px;overflow:hidden;background:#000;aspect-ratio:3/4;max-height:62vh;margin:0 auto;display:none}
 .camwrap.on{display:block}
 .camwrap video{width:100%;height:100%;object-fit:cover;display:block}
-.camwrap .guide{position:absolute;left:6%;right:6%;top:38%;height:24%;border:3px solid rgba(255,255,255,.85);border-radius:10px;box-shadow:0 0 0 9999px rgba(0,0,0,.25)}
-.camwrap .cap{position:absolute;left:0;right:0;bottom:8px;text-align:center;color:#fff;font-size:13px;text-shadow:0 1px 2px #000}
+.camwrap .guide{position:absolute;left:30%;width:40%;top:4%;height:92%;border:3px solid rgba(255,255,255,.9);border-radius:10px;box-shadow:0 0 0 9999px rgba(0,0,0,.3);transition:border-color .15s}
+.camwrap .guide.hit{border-color:#00e07a;border-width:6px}
+.camwrap .cap{position:absolute;left:6px;top:8px;width:26%;color:#fff;font-size:13px;line-height:1.4;text-shadow:0 1px 2px #000}
+.camwrap .res{position:absolute;right:6px;top:8px;width:26%;color:#fff;font-size:13px;font-weight:700;line-height:1.35;text-shadow:0 1px 2px #000;text-align:right}
+.camwrap .res.ok{color:#5dff9f}.camwrap .res.err{color:#ffd24d}
+.camtools{position:absolute;left:0;right:0;bottom:8px;display:flex;justify-content:center;gap:6px}
+.camtools button{min-height:40px;padding:0 12px;font-size:14px;background:rgba(0,0,0,.55);color:#fff;border:1px solid rgba(255,255,255,.5)}
+.camtools button[aria-pressed=true]{background:#fff;color:#000}
+.camdiag{font-size:11px;color:var(--mute);text-align:center;margin-top:4px;display:none}
+.camwrap.on+.camdiag{display:block}
 .ctrl{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
 .big{min-height:64px;font-size:18px;background:var(--ink);color:var(--bg)}
 .photo{position:relative;display:flex;align-items:center;justify-content:center;min-height:64px;border-radius:12px;background:var(--steel);font-weight:700;cursor:pointer}
@@ -105,10 +113,13 @@ details.rule ol{padding-left:20px;margin:8px 0 0;font-size:14px}
 
 <section>
   <div class="camwrap" id="camwrap">
-    <video id="video" playsinline muted></video>
-    <div class="guide"></div>
-    <div class="cap">太い1本のバーコードを枠に入れる</div>
+    <video id="video" playsinline muted autoplay></video>
+    <div class="guide" id="guide"></div>
+    <div class="cap">ラベル右の太いバーコードを<b>縦のまま</b>枠に入れる<br><br>近すぎるとボケます。20cmほど離す</div>
+    <div class="res" id="camres"></div>
+    <div class="camtools" id="camtools"></div>
   </div>
+  <div class="camdiag" id="camdiag"></div>
   <div class="ctrl">
     <button class="big" id="camBtn">カメラで読む</button>
     <label class="photo">写真で読む<input type="file" id="file" accept="image/*" capture="environment"></label>
@@ -241,6 +252,7 @@ document.addEventListener('pointerdown',unlock,{capture:true});
 let lastAdded=null;
 function judge(k,h,tr,s,undo){
   const j=$('judge');j.className='judge '+k;
+  const cr=$('camres');if(cr){cr.className='res '+k;cr.textContent=h+(tr?'\n'+pretty(tr):'');cr.style.whiteSpace='pre-line'}
   j.innerHTML='<div class="h">'+esc(h)+'</div>'+(tr?'<div class="tr num">'+esc(pretty(tr))+'</div>':'')+'<div class="s">'+esc(s||'')+'</div>'+
     (undo?'<button class="undo" id="undo">今のを取り消す</button>':'');
   if(undo)$('undo').onclick=()=>{cancel(undo);judge('','取り消しました',undo,'この番号は「取消済み」として残しました。もう一度読むと黄色の確認が出ます。')};
@@ -294,29 +306,100 @@ function check(tr,raw,how){
 }
 function cancel(tr){const r=S.scans[tr];if(!r)return;r.status='cancelled';r.cancelledAt=Date.now();save();render()}
 
-/* ---------- カメラで連続読み取り ---------- */
-let reader=null,camOn=false,lastText='',lastAt=0;
+/* ---------- カメラで連続読み取り ----------
+   FedEx のラベルは紙に横倒しで印刷されるため、スマホを縦に構えるとバーコードは縦向きに映る。
+   枠（縦長）の部分だけを切り出し、90度回して読む。横向きに映した場合のために、回さない読み方も交互に試す。 */
+let camOn=false,lastText='',lastAt=0,stream=null,track=null,det=null,frames=0,fpsT=0,flip=0;
 const ZX=window.ZXing;
-function makeHints(){const h=new Map();h.set(ZX.DecodeHintType.POSSIBLE_FORMATS,[ZX.BarcodeFormat.CODE_128]);h.set(ZX.DecodeHintType.TRY_HARDER,true);return h}
-async function camStart(){
-  if(!ZX){judge('err','読み取り部品がありません','','ページを開き直してください。手入力は使えます。');return}
-  if(!window.isSecureContext||!navigator.mediaDevices){judge('err','このページではカメラが使えません','','https のアドレスで開いてください（ファイルを直接開くとカメラが使えません）。「写真で読む」か手入力は使えます。');return}
-  reader=new ZX.BrowserMultiFormatReader(makeHints(),150);
-  $('camwrap').classList.add('on');$('camBtn').textContent='カメラを止める';camOn=true;
-  try{
-    await reader.decodeFromConstraints({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}},$('video'),(res)=>{
-      if(!res)return;
-      const t=res.getText(),now=Date.now();
-      if(t===lastText&&now-lastAt<4000){lastAt=now;return}   // 同じラベルが映り続けている間は読み直さない
-      if(ovOpen)return;
-      lastText=t;lastAt=now;
-      const tr=extract(t);
-      if(!tr){judge('err','FedEx の番号ではありません',t.slice(0,40),'太い1本のバーコード（ラベル下側の大きい方）を枠に入れてください。');return}
-      check(tr,t,'camera');
-    });
-  }catch(e){camStop();judge('err','カメラを開けませんでした','','カメラの使用を許可してください（設定 → Safari → カメラ）。「写真で読む」か手入力は使えます。')}
+function makeHints(hard){const h=new Map();h.set(ZX.DecodeHintType.POSSIBLE_FORMATS,[ZX.BarcodeFormat.CODE_128]);if(hard)h.set(ZX.DecodeHintType.TRY_HARDER,true);return h}
+const liveReader=ZX?(()=>{const r=new ZX.MultiFormatReader();r.setHints(makeHints(false));return r})():null;
+const hardReader=ZX?(()=>{const r=new ZX.MultiFormatReader();r.setHints(makeHints(true));return r})():null;
+const cv1=document.createElement('canvas'),cg1=cv1.getContext('2d',{willReadFrequently:true});
+function tryDecode(cv,hard){
+  for(const B of [ZX.HybridBinarizer,ZX.GlobalHistogramBinarizer]){
+    try{return (hard?hardReader:liveReader).decode(new ZX.BinaryBitmap(new B(new ZX.HTMLCanvasElementLuminanceSource(cv)))).getText()}catch(e){}
+  }
+  return null;
 }
-function camStop(){try{reader&&reader.reset()}catch(e){}reader=null;camOn=false;$('camwrap').classList.remove('on');$('camBtn').textContent='カメラで読む'}
+/* 画面の枠 → 映像のどこか（object-fit:cover の切り取りを考える） */
+function guideRect(){
+  const v=$('video'),vw=v.videoWidth,vh=v.videoHeight,bw=v.clientWidth,bh=v.clientHeight;
+  const sc=Math.max(bw/vw,bh/vh),sw=bw/sc,sh=bh/sc,ox=(vw-sw)/2,oy=(vh-sh)/2;
+  const g=$('guide'),gx=g.offsetLeft/bw,gy=g.offsetTop/bh,gw=g.offsetWidth/bw,gh=g.offsetHeight/bh;
+  /* 枠の横幅だけを使い、縦は映像の上から下まで全部読む（近づけて枠からはみ出しても読める） */
+  return {x:ox+sw*gx,y:0,w:sw*gw,h:vh,full:{x:0,y:0,w:vw,h:vh}};
+}
+function drawCrop(r,rotate,maxLen){
+  const k=Math.min(1,maxLen/Math.max(r.w,r.h));
+  const w=Math.round(r.w*k),h=Math.round(r.h*k),v=$('video');
+  if(rotate){cv1.width=h;cv1.height=w;cg1.setTransform(0,1,-1,0,h,0)}else{cv1.width=w;cv1.height=h;cg1.setTransform(1,0,0,1,0,0)}
+  cg1.drawImage(v,r.x,r.y,r.w,r.h,0,0,w,h);cg1.setTransform(1,0,0,1,0,0);
+  return cv1;
+}
+async function scanFrame(){
+  const v=$('video');if(v.readyState<2||!v.videoWidth)return null;
+  if(det){try{for(const x of await det.detect(v))if(extract(x.rawValue))return x.rawValue}catch(e){}}
+  if(!liveReader)return null;
+  const r=guideRect();flip++;
+  let t=tryDecode(drawCrop(r,true,1920),flip%3===0);       // 縦に映ったバーコード（ふつうの持ち方）。3回に1回はボケに強い読み方
+  if(!t&&flip%2===0)t=tryDecode(drawCrop(r.full,false,1600)); // 横に映ったバーコード
+  if(!t&&flip%2===1)t=tryDecode(drawCrop(r.full,true,1600));  // 枠から横にずれた縦のバーコード
+  return t;
+}
+function onText(t){
+  const now=Date.now();
+  if(t===lastText&&now-lastAt<4000){lastAt=now;return}   // 同じラベルが映り続けている間は読み直さない
+  if(ovOpen)return;
+  lastText=t;lastAt=now;
+  const g=$('guide');g.classList.add('hit');setTimeout(()=>g.classList.remove('hit'),400);
+  const tr=extract(t);
+  if(!tr){judge('err','FedEx の番号ではありません',t.slice(0,40),'ラベル右側の太い1本のバーコードを枠に入れてください。');return}
+  check(tr,t,'camera');
+}
+async function loop(){
+  if(!camOn)return;
+  if(!ovOpen){
+    let t=null;try{t=await scanFrame()}catch(e){}
+    frames++;
+    if(t)onText(t);
+  }
+  const now=performance.now();
+  if(now-fpsT>1000){const v=$('video');$('camdiag').textContent='映像 '+v.videoWidth+'×'+v.videoHeight+'・1秒に'+frames+'回読み取り中'+(det?'（端末の読み取り機能あり）':'');frames=0;fpsT=now}
+  setTimeout(loop,30);
+}
+function camTools(){
+  const box=$('camtools');box.innerHTML='';
+  let caps={};try{caps=track.getCapabilities?track.getCapabilities():{}}catch(e){}
+  try{if(caps.focusMode&&caps.focusMode.includes('continuous'))track.applyConstraints({advanced:[{focusMode:'continuous'}]})}catch(e){}
+  if(caps.zoom&&caps.zoom.max>1){
+    const zs=[1,1.5,2,3].filter(z=>z>=caps.zoom.min&&z<=caps.zoom.max);
+    const set=z=>{track.applyConstraints({advanced:[{zoom:z}]}).catch(()=>{});box.querySelectorAll('[data-z]').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.z===z)))};
+    zs.forEach(z=>{const b=document.createElement('button');b.dataset.z=z;b.textContent=z+'×';b.onclick=()=>set(z);box.appendChild(b)});
+    set(zs.includes(2)?2:zs[zs.length-1]);   // 2倍で少し離して構えるとピントが合いやすい
+  }
+  if(caps.torch){
+    const b=document.createElement('button');b.textContent='ライト';b.setAttribute('aria-pressed','false');
+    b.onclick=()=>{const on=b.getAttribute('aria-pressed')!=='true';track.applyConstraints({advanced:[{torch:on}]}).then(()=>b.setAttribute('aria-pressed',String(on))).catch(()=>{})};
+    box.appendChild(b);
+  }
+}
+async function camStart(){
+  if(!window.isSecureContext||!navigator.mediaDevices){judge('err','このページではカメラが使えません','','https のアドレスで開いてください。「写真で読む」か手入力は使えます。');return}
+  if(!det&&'BarcodeDetector' in window){try{const f=await BarcodeDetector.getSupportedFormats();if(f.includes('code_128'))det=new BarcodeDetector({formats:['code_128']})}catch(e){}}
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}});
+  }catch(e){judge('err','カメラを開けませんでした','','カメラの使用を許可してください（設定 → Safari → カメラ）。「写真で読む」か手入力は使えます。');return}
+  const v=$('video');v.srcObject=stream;
+  $('camwrap').classList.add('on');$('camBtn').textContent='カメラを止める';camOn=true;
+  try{await v.play()}catch(e){}
+  track=stream.getVideoTracks()[0];camTools();
+  $('camwrap').scrollIntoView({behavior:'smooth',block:'start'});
+  fpsT=performance.now();loop();
+}
+function camStop(){
+  camOn=false;try{stream&&stream.getTracks().forEach(t=>t.stop())}catch(e){}stream=null;track=null;
+  $('video').srcObject=null;$('camwrap').classList.remove('on');$('camBtn').textContent='カメラで読む';
+}
 $('camBtn').onclick=()=>{unlock();camOn?camStop():camStart()};
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&camOn)camStop()});
 
@@ -325,7 +408,7 @@ async function decodePhoto(f){
   if(!ZX)return [];
   let img;
   try{img=await createImageBitmap(f)}catch(e){img=await new Promise((ok,ng)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=ng;i.src=URL.createObjectURL(f)})}
-  const rd=new ZX.MultiFormatReader();rd.setHints(makeHints());
+  const rd=new ZX.MultiFormatReader();rd.setHints(makeHints(true));
   const W=img.width,H=img.height,found=new Set();
   const regions=[[0,0,1,1]];
   for(const [a,b] of [[0,.4],[.3,.4],[.6,.4],[0,.55],[.45,.55]]){regions.push([0,a,1,b]);regions.push([a,0,b,1])}
